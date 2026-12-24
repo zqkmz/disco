@@ -4,6 +4,7 @@
   const S = plugin.storage;
   if (typeof S.text !== "string") S.text = "{名前} おはよう！☀️";
   if (typeof S.debug !== "boolean") S.debug = false;
+  if (typeof S.rowButton !== "boolean") S.rowButton = true;
 
   const ChannelStore = metro.findByStoreName("ChannelStore");
   const UserStore = metro.findByStoreName("UserStore");
@@ -14,6 +15,9 @@
   const TableMod = metro.findByProps("TableRow");
   const toast = (m) => { try { ui.toasts.showToast(m, ui.assets.getAssetIDByName("CheckmarkLargeIcon")); } catch (e) {} };
 
+  // 半角でも全角でも、ほかのかっこでも名前に置き換える
+  const NAME_TAG = /[{｛(（\[［「『【<＜〈《]\s*名前\s*[}｝)）\]］」』】>＞〉》]/g;
+
   function nameOf(ch) {
     try {
       const id = (ch.recipients && ch.recipients[0]) || (ch.rawRecipients && ch.rawRecipients[0] && ch.rawRecipients[0].id);
@@ -22,11 +26,25 @@
       return nick || (u && (u.globalName || u.username)) || "";
     } catch (e) { return ""; }
   }
-  function textFor(ch) { return String(S.text || "").split("{名前}").join(nameOf(ch)); }
+  function textFor(ch) { return String(S.text || "").replace(NAME_TAG, () => nameOf(ch)); }
+  // 今日送った相手（ボタンの見た目を変えるためだけに使う）
+  const listeners = new Set();
+  const today = () => new Date().toDateString();
+  const sentToday = (id) => !!(S.sent && S.sent.day === today() && S.sent.ids && S.sent.ids[id]);
+  function markSent(id) {
+    const ids = S.sent && S.sent.day === today() ? Object.assign({}, S.sent.ids) : {};
+    ids[id] = true;
+    S.sent = { day: today(), ids };
+    listeners.forEach((f) => { try { f(); } catch (e) {} });
+  }
+  const lastSent = {};
   function send(ch) {
     const content = textFor(ch);
     if (!content.trim()) return toast("送る文章が空です（プラグインの設定で書いてください）");
+    if (Date.now() - (lastSent[ch.id] || 0) < 3000) return; // 連打で二重に送らない
+    lastSent[ch.id] = Date.now();
     MessageActions.sendMessage(ch.id, { content, tts: false, invalidEmojis: [], validNonShortcutEmojis: [] });
+    markSent(ch.id);
     toast((nameOf(ch) || "相手") + " に送りました");
   }
   function findChannel(props, key) {
@@ -131,8 +149,64 @@
     return { state, wrap: (t) => wrapType(t, "root", 0), nameOfType };
   }
 
+  // DM一覧の行の右端に付けるボタン
+  const IconBtnMod = metro.findByProps("IconButton");
+  const assetId = (...names) => { for (const n of names) { const id = ui.assets.getAssetIDByName(n); if (id) return id; } };
+  function RowButton({ ch }) {
+    const RN = metro.common.ReactNative;
+    const [, tick] = React.useState(0);
+    React.useEffect(() => {
+      const f = () => tick((n) => n + 1);
+      listeners.add(f);
+      return () => { listeners.delete(f); };
+    }, []);
+    const done = sentToday(ch.id);
+    const icon = done ? assetId("CheckmarkLargeIcon", "CheckmarkSmallIcon") : assetId("SendMessageIcon", "SunIcon");
+    const label = done ? "モーニングコールを送る（今日は送信済み）" : "モーニングコールを送る";
+    const onPress = () => send(ch);
+    const inner = IconBtnMod && IconBtnMod.IconButton
+      ? React.createElement(IconBtnMod.IconButton, { icon, size: "sm", variant: done ? "tertiary" : "secondary", onPress, accessibilityLabel: label })
+      : React.createElement(RN.TouchableOpacity, { onPress, accessibilityLabel: label, hitSlop: 8 }, React.createElement(RN.Text, { style: { fontSize: 20 } }, done ? "✅" : "☀️"));
+    return React.createElement(RN.View, { style: { marginLeft: 8, alignSelf: "center" } }, inner);
+  }
+  function addRowButton(node, ch) {
+    const isContent = (x) => React.isValidElement(x) && x.props && x.props.channel && "hasNameplate" in x.props && "hasActivity" in x.props;
+    const walk = (n) => {
+      if (!React.isValidElement(n) || !n.props) return null;
+      const c = n.props.children;
+      const kids = c === undefined || c === null ? [] : Array.isArray(c) ? c : [c];
+      const at = kids.findIndex(isContent);
+      if (at >= 0) {
+        const copy = kids.slice();
+        copy.splice(at + 1, 0, React.createElement(RowButton, { key: "mc-row", ch }));
+        return React.cloneElement(n, undefined, ...copy);
+      }
+      for (let i = 0; i < kids.length; i++) {
+        const r = walk(kids[i]);
+        if (r) { const copy = kids.slice(); copy[i] = r; return React.cloneElement(n, undefined, ...copy); }
+      }
+      return null;
+    };
+    return walk(node);
+  }
+  let rowStatus = "まだ描かれていません";
+  function patchRows() {
+    const Base = metro.findByTypeName("MessagesItemChannelBase");
+    if (!Base || typeof Base.type !== "function") { rowStatus = "DM一覧の部品が見つかりません"; return; }
+    unpatches.push(patcher.after("type", Base, (args, res) => {
+      try {
+        const ch = args[0] && args[0].channel;
+        if (!S.rowButton || !ch || ch.type !== 1) return res;
+        const out = addRowButton(res, ch);
+        rowStatus = out ? "表示中" : "行の作りが想定と違います";
+        return out || res;
+      } catch (e) { rowStatus = "エラー: " + e.message; return res; }
+    }));
+  }
+
   let unpatches = [];
   function onLoad() {
+    try { patchRows(); } catch (e) { rowStatus = "エラー: " + e.message; }
     unpatches.push(patcher.before("openLazy", LazySheet, (args) => {
       const comp = args[0], key = args[1], props = args[2];
       const ch = findChannel(props, key);
@@ -179,9 +253,15 @@
     const h = React.createElement;
     return h(metro.common.ReactNative.ScrollView, { style: { flex: 1 } },
       h(F.FormSection, { title: "送る文章" },
-        h(F.FormInput, { title: "{名前} と書くと、相手の名前に置き換わります", value: S.text, onChange: (v) => (S.text = v), multiline: true, placeholder: "{名前} おはよう！" })),
+        h(F.FormInput, { title: "（名前）と書くと、相手の名前に置き換わります", value: S.text, onChange: (v) => (S.text = v), multiline: true, placeholder: "（名前）おはよう！" }),
+        h(F.FormRow, { label: "文章の先頭に（名前）を入れる", onPress: () => { S.text = "（名前）" + S.text; } }),
+        h(F.FormText, null, "かっこは全角でも半角でも使えます。"),
+        h(F.FormText, null, "例: " + String(S.text || "").replace(NAME_TAG, "たろう"))),
+      h(F.FormSection, { title: "DM一覧のボタン" },
+        h(F.FormSwitchRow, { label: "名前の横にボタンを出す", subLabel: "切り替えたあと、DM一覧を開き直すと反映されます", value: S.rowButton, onValueChange: (v) => (S.rowButton = v) }),
+        h(F.FormText, null, "ボタンの状態: " + rowStatus)),
       h(F.FormSection, { title: "使い方" },
-        h(F.FormText, null, "DM一覧で相手を長押し →「モーニングコールを送る」。DMの中では /mc でも送れます。")),
+        h(F.FormText, null, "DM一覧の右端のボタンを押すと、確認なしですぐ送られます。今日送った相手はチェックマークになります。長押しメニューと /mc でも送れます。")),
       h(F.FormSection, { title: "うまく出ないとき" },
         h(F.FormSwitchRow, { label: "メニュー名を表示する（調査用）", subLabel: "長押ししたとき、メニューの名前を画面に出します", value: S.debug, onValueChange: (v) => (S.debug = v) })));
   }
