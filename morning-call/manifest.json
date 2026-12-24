@@ -1,1 +1,1 @@
-{"name":"Morning Call","description":"DM一覧で相手を長押しすると、決めた文章をその人に送れます（{名前}で相手の名前）。/mc でも送れます。","authors":[{"name":"zqkmz","id":"0"}],"main":"index.js","hash":"v2","vendetta":{"icon":"SunIcon"}}
+{"name":"Morning Call","description":"DM一覧で相手を長押しすると、決めた文章をその人に送れます（{名前}で相手の名前）。/mc でも送れます。","authors":[{"name":"zqkmz","id":"0"}],"main":"index.js","hash":"v3","vendetta":{"icon":"SunIcon"}}
