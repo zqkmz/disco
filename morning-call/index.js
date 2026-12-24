@@ -29,9 +29,13 @@
     MessageActions.sendMessage(ch.id, { content, tts: false, invalidEmojis: [], validNonShortcutEmojis: [] });
     toast((nameOf(ch) || "相手") + " に送りました");
   }
-  function findChannel(props) {
+  function findChannel(props, key) {
+    let ch = null;
+    const m = /ChannelLongPress-(\d+)/.exec(String(key || ""));
+    if (m) ch = ChannelStore.getChannel(m[1]);
+    if (ch) return ch.type === 1 ? ch : null;
     if (!props) return null;
-    let ch = props.channel || (props.channelId && ChannelStore.getChannel(props.channelId));
+    ch = props.channel || (props.channelId && ChannelStore.getChannel(props.channelId));
     if (!ch && props.privateChannel) ch = props.privateChannel;
     if (!ch && props.id && ChannelStore.getChannel(props.id)) ch = ChannelStore.getChannel(props.id);
     return ch && ch.type === 1 ? ch : null; // 1 = 1対1のDM
@@ -49,15 +53,20 @@
   function onLoad() {
     unpatches.push(patcher.before("openLazy", LazySheet, (args) => {
       const comp = args[0], key = args[1], props = args[2];
-      if (S.debug) toast("メニュー名: " + key);
-      const ch = findChannel(props);
+      if (S.debug) toast("メニュー名: " + key + " / " + Object.keys(props || {}).join(","));
+      const ch = findChannel(props, key);
       if (!ch || !comp || typeof comp.then !== "function") return;
       comp.then((mod) => {
         const un = patcher.after("default", mod, (_, res) => {
           React.useEffect(() => () => un(), []);
           try {
             const list = utils.findInReactTree(res, (x) => Array.isArray(x) && x.some((c) => c && c.props && (c.props.label || c.props.onPress)));
-            if (list && !list.some((c) => c && c.key === "mc-send")) list.unshift(makeRow(ch));
+            if (list) {
+              if (!list.some((c) => c && c.key === "mc-send")) list.unshift(makeRow(ch));
+            } else if (res && res.props) {
+              const kids = res.props.children;
+              res.props.children = [makeRow(ch)].concat(Array.isArray(kids) ? kids : [kids]);
+            }
           } catch (e) { if (S.debug) toast("追加できませんでした: " + e.message); }
           return res;
         });
