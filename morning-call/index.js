@@ -69,7 +69,8 @@
 
   // メニューの中身は何重にも包まれていることがあるので、行が見つかるまで内側をたどって差し込む
   const MAX_DEPTH = 8;
-  function makeInjector(ch) {
+  const ours = new WeakSet(); // 自分が作った部品（二重に包まないための目印）
+  function makeInjector(ch, deep) {
     const Row = RowMod && RowMod.ActionSheetRow;
     const Group = Row && Row.Group;
     const cache = new Map();
@@ -117,22 +118,22 @@
     }
 
     function wrapType(type, path, depth) {
-      if (depth > MAX_DEPTH || !type || typeof type === "string") return null;
+      if (depth > MAX_DEPTH || !type || typeof type === "string" || ours.has(type)) return null;
       const id = path + "@" + depth;
       const hit = cache.get(id);
       if (hit && hit.type === type) return hit.wrapped;
       let wrapped = null;
       if (typeof type === "function") {
         if (type.prototype && type.prototype.isReactComponent) return null;
-        const me = {};
+        const me = id;
         wrapped = function (props, ref) {
           const res = type.call(this, props, ref);
           try {
-            if (state.owner && state.owner !== me) return wrapInner(res, id, depth);
+            if (state.owner && state.owner !== me) return deep ? wrapInner(res, id, depth) : res;
             const done = insert(res);
             if (done) { state.owner = me; return done; }
             if (state.seen.length < 60) state.seen.push(depth + ":" + nameOfType(type));
-            return wrapInner(res, id, depth);
+            return deep ? wrapInner(res, id, depth) : res;
           } catch (e) { state.seen.push("ERR " + e.message); return res; }
         };
         Object.keys(type).forEach((k) => { try { wrapped[k] = type[k]; } catch (e) {} });
@@ -143,7 +144,7 @@
         const inner = wrapType(type.render, path + "f", depth);
         if (inner) wrapped = React.forwardRef((p, r) => inner(p, r));
       }
-      if (wrapped) cache.set(id, { type, wrapped });
+      if (wrapped) { ours.add(wrapped); cache.set(id, { type, wrapped }); }
       return wrapped;
     }
     return { state, wrap: (t) => wrapType(t, "root", 0), nameOfType };
@@ -189,19 +190,39 @@
     };
     return walk(node);
   }
-  let rowStatus = "まだ描かれていません";
-  function patchRows() {
-    const Base = metro.findByTypeName("MessagesItemChannelBase");
-    if (!Base || typeof Base.type !== "function") { rowStatus = "DM一覧の部品が見つかりません"; return; }
-    unpatches.push(patcher.after("type", Base, (args, res) => {
+  let rowStatus = "まだ一覧の行が描かれていません（DM一覧を少しスクロールしてください）";
+  // 一覧はプラグインより先に描かれることがあるので、行が作られる瞬間に自分の部品へ差し替える
+  const rowCache = new WeakMap();
+  function rowTypeFor(Base) {
+    let W = rowCache.get(Base);
+    if (W) return W;
+    W = React.memo(function MorningCallRow(props) {
+      const res = Base.type(props);
       try {
-        const ch = args[0] && args[0].channel;
+        const ch = props.channel;
         if (!S.rowButton || !ch || ch.type !== 1) return res;
         const out = addRowButton(res, ch);
         rowStatus = out ? "表示中" : "行の作りが想定と違います";
         return out || res;
       } catch (e) { rowStatus = "エラー: " + e.message; return res; }
-    }));
+    });
+    ours.add(W);
+    rowCache.set(Base, W);
+    return W;
+  }
+  function patchRows() {
+    const jsx = metro.findByProps("jsx", "jsxs");
+    const Base = metro.findByTypeName("MessagesItemChannelBase");
+    if (!jsx) { rowStatus = "描画の部品が見つかりません"; return; }
+    if (!Base || typeof Base.type !== "function") { rowStatus = "DM一覧の部品が見つかりません"; return; }
+    const swap = (args, ret) => {
+      if (args[0] !== Base || !ret) return;
+      const props = Object.assign({}, ret.props);
+      if (ret.key !== null && ret.key !== undefined) props.key = ret.key;
+      return React.createElement(rowTypeFor(Base), props);
+    };
+    unpatches.push(patcher.after("jsx", jsx, swap));
+    unpatches.push(patcher.after("jsxs", jsx, swap));
   }
 
   let unpatches = [];
@@ -214,15 +235,16 @@
         if (S.debug) toast("メニュー名: " + key);
         return;
       }
-      const inj = makeInjector(ch);
+      // 内側までたどるのはDM一覧の長押しメニューだけ。プロフィールなど他の画面は表面だけ見る
+      const inj = makeInjector(ch, /^ChannelLongPress-/.test(String(key)));
       args[0] = comp.then((mod) => {
         const orig = mod && mod.default ? mod.default : mod;
         const wrapped = inj.wrap(orig);
         if (S.debug) setTimeout(() => {
-          if (inj.state.owner) return toast("v3: ボタンを追加しました");
-          const info = "v3 " + String(key).replace(/\d+/g, "#") + " type=" + typeof orig + " wrap=" + !!wrapped + " | " + inj.state.seen.join(" > ");
+          if (inj.state.owner) return toast("v5: ボタンを追加しました");
+          const info = "v5 " + String(key).replace(/\d+/g, "#") + " type=" + typeof orig + " wrap=" + !!wrapped + " | " + inj.state.seen.join(" > ");
           try { metro.common.clipboard.setString(info); } catch (e) {}
-          toast("v3: 追加できませんでした。調査結果をコピーしました");
+          toast("v5: 追加できませんでした。調査結果をコピーしました");
         }, 1200);
         return wrapped ? { __esModule: true, default: wrapped } : mod;
       });
@@ -258,7 +280,7 @@
         h(F.FormText, null, "かっこは全角でも半角でも使えます。"),
         h(F.FormText, null, "例: " + String(S.text || "").replace(NAME_TAG, "たろう"))),
       h(F.FormSection, { title: "DM一覧のボタン" },
-        h(F.FormSwitchRow, { label: "名前の横にボタンを出す", subLabel: "切り替えたあと、DM一覧を開き直すと反映されます", value: S.rowButton, onValueChange: (v) => (S.rowButton = v) }),
+        h(F.FormSwitchRow, { label: "名前の横にボタンを出す", subLabel: "切り替えたあと、DM一覧を少しスクロールすると反映されます", value: S.rowButton, onValueChange: (v) => (S.rowButton = v) }),
         h(F.FormText, null, "ボタンの状態: " + rowStatus)),
       h(F.FormSection, { title: "使い方" },
         h(F.FormText, null, "DM一覧の右端のボタンを押すと、確認なしですぐ送られます。今日送った相手はチェックマークになります。長押しメニューと /mc でも送れます。")),
